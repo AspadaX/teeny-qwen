@@ -1,1 +1,2 @@
-model_filepath = "/data/llama-cpp/Qwen3.8-27B-Q4_0.gguf"
+# model_filepath = "/data/llama-cpp/Qwen3.8-27B-Q4_0.gguf"
+model_filepath = "/data/llama-cpp/Qwen3.5-0.8B-BF16.gguf"
