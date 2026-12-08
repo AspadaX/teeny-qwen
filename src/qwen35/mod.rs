@@ -1,0 +1,8 @@
+//! Qwen3.5 (`general.architecture = qwen35`): hybrid Gated DeltaNet + gated full attention.
+
+mod config;
+pub mod constants;
+pub mod tensor_names;
+mod validate;
+
+pub use config::{AttentionConfig, DeltaNetConfig, DeltaNetTensorLayout, LayerKind, Qwen35Config};
