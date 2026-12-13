@@ -2,6 +2,7 @@
 
 mod config;
 pub mod constants;
+pub mod full_attention;
 pub mod gated_delta_net;
 pub mod tensor_names;
 mod validate;
