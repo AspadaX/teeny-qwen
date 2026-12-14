@@ -29,21 +29,26 @@ pub struct FullAttentionWeights {
 ///
 /// `hidden_states` is `[batch, sequence, hidden_size]`; the result has the
 /// same shape. Text positions are `0..sequence`.
-///
-/// The layer:
-/// 1. projects to query + gate, with query and gate stored per head;
-/// 2. RMS-normalizes each query and key head;
-/// 3. applies partial RoPE to the first `rope_dimension` dims;
-/// 4. repeats key/value heads for grouped-query attention;
-/// 5. runs causal scaled dot-product attention;
-/// 6. multiplies by `sigmoid(gate)` and applies the output projection.
 pub fn compute_full_attention(
     hidden_states: &Tensor,
     weights: &FullAttentionWeights,
     config: &AttentionConfig,
     rms_norm_epsilon: f32,
 ) -> Result<Tensor> {
-    let _ = (hidden_states, weights, config, rms_norm_epsilon);
+    // RMSNorm
+
+    // Linear projection, y = Wx + b
+    // However, b is dropped.
+
+    // Normalize Q and K
+
+    // Partial RoPE
+
+    // KV Cache
+
+    // Groupped Query Attention
+
+    // Concat the heads
     bail!(
         "compute_full_attention is not implemented yet; start with step_1 in tests/full_attention.rs"
     )
