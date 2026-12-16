@@ -1,7 +1,8 @@
 //! Qwen3.5 full (gated) attention layer.
 
 use anyhow::{Result, bail};
-use candle_core::Tensor;
+use candle_core::{D, Tensor};
+use candle_nn::ops::rms_norm;
 
 use super::AttentionConfig;
 
@@ -35,10 +36,30 @@ pub fn compute_full_attention(
     config: &AttentionConfig,
     rms_norm_epsilon: f32,
 ) -> Result<Tensor> {
-    // RMSNorm
+    let (batch, sequence, _hidden_dimension) = hidden_states.dims3()?;
 
     // Linear projection, y = Wx + b
     // However, b is dropped.
+    //
+    // For q and gate, we need to reshape them into [batch, sequence, heads, head dims * 2] first,
+    // because q and gate are fused together in qwen35 arch.
+    //
+    // TODO: candle's gguf shape?
+    let fused_q_gate = hidden_states.matmul(&weights.query)?.reshape((
+        batch,
+        sequence,
+        config.head_count,
+        config.head_dimension * 2,
+    ))?;
+
+    // Split the fused q gate weight into two along the last dim, which is head dim.
+    // Then we get the q and gate.
+    let splited_q_gate = fused_q_gate.chunk(2, D::Minus1)?;
+    let q = splited_q_gate[0].contiguous()?;
+    let gate = splited_q_gate[1].contiguous()?;
+
+    let k = hidden_states.matmul(&weights.key)?;
+    let v = hidden_states.matmul(&weights.value)?;
 
     // Normalize Q and K
 
