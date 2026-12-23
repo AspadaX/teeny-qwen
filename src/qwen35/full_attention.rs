@@ -1,7 +1,12 @@
 //! Qwen3.5 full (gated) attention layer.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use candle_core::{D, Tensor};
+use candle_nn::ops::{rms_norm, sigmoid};
+
+use crate::qwen35::{
+    attention::compute_attention, mask::create_causal_mask, rope::compute_partial_rope,
+};
 
 use super::AttentionConfig;
 
@@ -28,9 +33,18 @@ pub struct FullAttentionWeights {
 /// Runs one Qwen3.5 full-attention layer on a fresh sequence.
 ///
 /// `hidden_states` is `[batch, sequence, hidden_size]`; the result has the
-/// same shape. Text positions are `0..sequence`.
+/// same shape.
+///
+/// `rope_cos` and `rope_sin` are `[sequence, rope_dimension / 2]`, the layout
+/// `candle_nn::rotary_emb::rope` expects. Row `t` holds `cos(angle)` and
+/// `sin(angle)` for the token at row `t`, with
+/// `angle_i = position_t / rope_frequency_base^(2i / rope_dimension)`.
+/// Column `i` rotates the NEOX pair `(i, i + rope_dimension / 2)`. The caller
+/// chooses the positions, so the tables also encode where the sequence starts.
 pub fn compute_full_attention(
     hidden_states: &Tensor,
+    rope_cos: &Tensor,
+    rope_sin: &Tensor,
     weights: &FullAttentionWeights,
     config: &AttentionConfig,
     rms_norm_epsilon: f32,
@@ -54,17 +68,22 @@ pub fn compute_full_attention(
 
     // Split the fused q gate weight into two along the last dim, which is head dim.
     // Then we get the q and gate.
-    let splited_q_gate = fused_query_gate.chunk(2, D::Minus1)?;
-    let q = splited_q_gate[0].contiguous()?;
-    let gate = splited_q_gate[1].contiguous()?;
+    let splited_query_gate = fused_query_gate.chunk(2, D::Minus1)?;
+    // [batch, sequence, heads, head dims]
+    let query = splited_query_gate[0].contiguous()?;
+    let gate = splited_query_gate[1].contiguous()?;
 
-    let k = hidden_states.matmul(&weights.key.t()?)?.reshape((
+    // hidden_states: [B * S, in]
+    // key: [out, in], after being transposed: [in, out]
+    // Result without rehsape: [B * S, out]
+    // After reshape: [B, S, 2, 256]
+    let key = hidden_states.matmul(&weights.key.t()?)?.reshape((
         batch,
         sequence,
         config.key_value_head_count,
         config.head_dimension,
     ))?;
-    let v = hidden_states.matmul(&weights.value.t()?)?.reshape((
+    let value = hidden_states.matmul(&weights.value.t()?)?.reshape((
         batch,
         sequence,
         config.key_value_head_count,
@@ -72,15 +91,42 @@ pub fn compute_full_attention(
     ))?;
 
     // Normalize Q and K
+    let normalized_query = rms_norm(&query, &weights.query_norm, rms_norm_epsilon)?;
+    let normalized_key = rms_norm(&key, &weights.key_norm, rms_norm_epsilon)?;
 
-    // Partial RoPE
+    let causal_mask = create_causal_mask(&query, &key, hidden_states.device())?;
 
-    // KV Cache
+    // Partial RoPE, for feeding model positional info of the input tokens
+    // by rotating the first half of the input tokens differently.
+    //
+    // Shape for xs: [batch, sequence, heads, dim]
+    let roped_query =
+        compute_partial_rope(&normalized_query, rope_cos, rope_sin, config.rope_dimension)?;
+    let roped_key =
+        compute_partial_rope(&normalized_key, rope_cos, rope_sin, config.rope_dimension)?;
 
     // Groupped Query Attention
+    let g = config.head_count / config.key_value_head_count;
+    let key = roped_key.unsqueeze(3)?.repeat((1, 1, 1, g, 1))?.reshape((
+        batch,
+        sequence,
+        config.head_count,
+        config.head_dimension,
+    ))?;
+    let value = value.unsqueeze(3)?.repeat((1, 1, 1, g, 1))?.reshape((
+        batch,
+        sequence,
+        config.head_count,
+        config.head_dimension,
+    ))?;
 
-    // Concat the heads
-    bail!(
-        "compute_full_attention is not implemented yet; start with step_1 in tests/full_attention.rs"
-    )
+    // [batch, sequence, heads, head dims] -> [batch, heads, sequence, head dims]
+    let attention = compute_attention(
+        &roped_query.transpose(1, 2)?.contiguous()?,
+        &key.transpose(1, 2)?.contiguous()?,
+        &value.transpose(1, 2)?.contiguous()?,
+        Some(&causal_mask),
+    )?;
+
+    Ok(attention.broadcast_mul(&sigmoid(&gate.transpose(1, 2)?.contiguous()?)?)?)
 }

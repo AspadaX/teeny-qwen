@@ -3,7 +3,9 @@
 //!     cargo test --test full_attention -- --test-threads=1        # all steps, in order
 //!     cargo test --test full_attention step_3                    # one step
 //!
-//! `hidden` is `[batch, sequence, hidden_size]`. Every expected value comes from
+//! `hidden` is `[batch, sequence, hidden_size]`. The RoPE tables `rope_cos` and
+//! `rope_sin` are `[sequence, rope_dimension / 2]` and are built outside the
+//! layer by `create_rope_tables`. Every expected value comes from
 //! `compute_reference`, plain loops with no candle. The first steps also use
 //! hand-computed expectations, so the reference itself is checked.
 //!
@@ -12,7 +14,7 @@
 //!     q_and_gate = hidden · query_weightᵀ        per head: [query | gate]
 //!     q = rms_norm(q, query_norm)                per head
 //!     k = rms_norm(k, key_norm)                  per head
-//!     q, k = partial_rope(q, k)                  first rope_dimension dims
+//!     q, k = partial_rope(q, k, cos, sin)        first rope_dimension dims
 //!     scores = q · kᵀ / sqrt(head_dimension)     causal mask before softmax
 //!     attn = softmax(scores) · v
 //!     output = (attn * sigmoid(gate)) · output_weightᵀ
@@ -35,6 +37,12 @@ const STABILITY_TOLERANCE: f32 = 1e-3;
 
 struct Case {
     hidden: Tensor,
+    /// Position of row 0. The RoPE tables cover `first_position..first_position + sequence`.
+    first_position: usize,
+    /// `[sequence, rope_dimension / 2]`.
+    rope_cos: Tensor,
+    /// `[sequence, rope_dimension / 2]`.
+    rope_sin: Tensor,
     weights: FullAttentionWeights,
     config: AttentionConfig,
 }
@@ -160,8 +168,13 @@ fn step_3_gate_is_per_head_and_sigmoid() {
     }
     let value = Tensor::from_vec(value_values, (head_dimension, hidden_size), &device).unwrap();
 
+    let config = create_config(head_count, 1, head_dimension, 0);
+    let (rope_cos, rope_sin) = create_rope_tables(0, sequence, &config);
     let case = Case {
         hidden,
+        first_position: 0,
+        rope_cos,
+        rope_sin,
         weights: FullAttentionWeights {
             query,
             key,
@@ -171,7 +184,7 @@ fn step_3_gate_is_per_head_and_sigmoid() {
                 .unwrap(),
             key_norm: Tensor::ones((head_dimension,), DType::F32, &device).unwrap(),
         },
-        config: create_config(head_count, 1, head_dimension, 0),
+        config,
     };
 
     let hidden = read_values(&case.hidden);
@@ -249,6 +262,25 @@ fn step_5_partial_rope() {
          \x20 Use NEOX pairs: dim i rotates with dim i + rope_dimension/2.\n\
          \x20 angle = position / base^(2*i/rope_dimension), base = 10000.\n\
          \x20 RMSNorm comes before RoPE. Dims 4..7 pass through unchanged.",
+    );
+}
+
+/// The layer must rotate with the tables it is given, not rebuild its own.
+/// These tables start at position 5, as if 5 tokens came before this sequence.
+#[test]
+fn step_5_uses_given_rope_tables() {
+    let mut case = create_case(1, 4, 16, 2, 1, 8, 4, 511);
+    zero_gate(&mut case.weights, 2, 8);
+    set_first_position(&mut case, 5);
+
+    let output = run("step 5", &case);
+    assert_close(
+        "step 5",
+        &case,
+        &output,
+        "  The RoPE tables here start at position 5, not 0.\n\
+         \x20 Rotate with rope_cos/rope_sin exactly as passed in: row t of the tables\n\
+         \x20 belongs to row t of the sequence. Do not rebuild the angles inside the layer.",
     );
 }
 
@@ -337,28 +369,46 @@ fn step_9_rejects_bad_shapes() {
     let device = Device::Cpu;
     let bad_hidden = Tensor::zeros((3, 16), DType::F32, &device).unwrap();
     assert!(
-        compute_full_attention(&bad_hidden, &case.weights, &case.config, EPSILON).is_err(),
+        call_layer(&case, &bad_hidden, &case.weights, &case.config).is_err(),
         "\n[step 9] a 2-D hidden state must return an error, not panic or silently reshape."
     );
 
     let mut bad_weights = create_weights(16, 2, 1, 8, 902);
     bad_weights.query = Tensor::zeros((3, 4), DType::F32, &device).unwrap();
     assert!(
-        compute_full_attention(&case.hidden, &bad_weights, &case.config, EPSILON).is_err(),
+        call_layer(&case, &case.hidden, &bad_weights, &case.config).is_err(),
         "\n[step 9] a query weight with the wrong shape must return an error."
     );
 
     let bad_config = create_config(3, 2, 8, 4);
     assert!(
-        compute_full_attention(&case.hidden, &case.weights, &bad_config, EPSILON).is_err(),
+        call_layer(&case, &case.hidden, &case.weights, &bad_config).is_err(),
         "\n[step 9] head_count must be divisible by key_value_head_count."
     );
 
     let bad_rope = create_config(2, 1, 8, 3);
     assert!(
-        compute_full_attention(&case.hidden, &case.weights, &bad_rope, EPSILON).is_err(),
+        call_layer(&case, &case.hidden, &case.weights, &bad_rope).is_err(),
         "\n[step 9] rope_dimension must be even and <= head_dimension."
     );
+
+    // The tables must be [sequence, rope_dimension / 2] = [3, 2].
+    for bad_table_shape in [(4, 2), (3, 4), (3, 1)] {
+        let bad_table = Tensor::zeros(bad_table_shape, DType::F32, &device).unwrap();
+        assert!(
+            compute_full_attention(
+                &case.hidden,
+                &bad_table,
+                &bad_table,
+                &case.weights,
+                &case.config,
+                EPSILON,
+            )
+            .is_err(),
+            "\n[step 9] RoPE tables of shape {bad_table_shape:?} must return an error; \
+             expected [sequence, rope_dimension / 2] = [3, 2]."
+        );
+    }
 }
 
 // ===========================================================================
@@ -373,6 +423,7 @@ enum Mistake {
     FullRope,
     AdjacentRope,
     NoRope,
+    IgnoredRopeTables,
     NoQueryKeyNorm,
     NormAfterRope,
     SiluGate,
@@ -382,12 +433,13 @@ enum Mistake {
 }
 
 impl Mistake {
-    const ALL: [Mistake; 11] = [
+    const ALL: [Mistake; 12] = [
         Mistake::NoCausalMask,
         Mistake::GlobalGateChunk,
         Mistake::FullRope,
         Mistake::AdjacentRope,
         Mistake::NoRope,
+        Mistake::IgnoredRopeTables,
         Mistake::NoQueryKeyNorm,
         Mistake::NormAfterRope,
         Mistake::SiluGate,
@@ -414,6 +466,10 @@ impl Mistake {
                  dim i rotates with dim i + rope_dimension/2."
             }
             Mistake::NoRope => "You skipped RoPE.",
+            Mistake::IgnoredRopeTables => {
+                "You rotated with positions 0..sequence instead of the rope_cos/rope_sin tables \
+                 you were given. Use the tables as passed in."
+            }
             Mistake::NoQueryKeyNorm => {
                 "You skipped the per-head RMSNorm on query and key before attention."
             }
@@ -502,13 +558,17 @@ fn compute_reference(case: &Case, mistake: Mistake) -> Vec<f32> {
                 );
             }
 
+            let rope_position = match mistake {
+                Mistake::IgnoredRopeTables => position,
+                _ => case.first_position + position,
+            };
             for head in 0..head_count {
                 apply_norm_and_rope(
                     &mut queries[position][head],
                     &query_norm,
                     rope_dimension,
                     base,
-                    position,
+                    rope_position,
                     mistake,
                 );
             }
@@ -518,7 +578,7 @@ fn compute_reference(case: &Case, mistake: Mistake) -> Vec<f32> {
                     &key_norm,
                     rope_dimension,
                     base,
-                    position,
+                    rope_position,
                     mistake,
                 );
             }
@@ -632,9 +692,7 @@ fn apply_rope(
             true => (2 * index, 2 * index + 1),
             false => (index, index + half),
         };
-        let frequency = 1.0 / base.powf(2.0 * index as f32 / rotated_dimension as f32);
-        let angle = position as f32 * frequency;
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = compute_rope_angle(position, index, rotated_dimension, base).sin_cos();
         let x0 = values[left];
         let x1 = values[right];
         values[left] = x0 * cos - x1 * sin;
@@ -684,8 +742,25 @@ fn silu(value: f32) -> f32 {
 // Helpers that build readable failure messages.
 // ===========================================================================
 
+/// Calls the layer with `case`'s RoPE tables and the given inputs.
+fn call_layer(
+    case: &Case,
+    hidden: &Tensor,
+    weights: &FullAttentionWeights,
+    config: &AttentionConfig,
+) -> anyhow::Result<Tensor> {
+    compute_full_attention(
+        hidden,
+        &case.rope_cos,
+        &case.rope_sin,
+        weights,
+        config,
+        EPSILON,
+    )
+}
+
 fn run(step: &str, case: &Case) -> Tensor {
-    match compute_full_attention(&case.hidden, &case.weights, &case.config, EPSILON) {
+    match call_layer(case, &case.hidden, &case.weights, &case.config) {
         Ok(output) => output,
         Err(error) => panic!(
             "\n[{step}] compute_full_attention returned an error:\n  {error}\n\n{}\n\
@@ -779,7 +854,7 @@ fn check_batches_independent(case: &Case, output: &Tensor) {
     let (batch, _, _) = case.hidden.dims3().unwrap();
     for batch_index in 0..batch {
         let hidden = case.hidden.narrow(0, batch_index, 1).unwrap();
-        let alone = match compute_full_attention(&hidden, &case.weights, &case.config, EPSILON) {
+        let alone = match call_layer(case, &hidden, &case.weights, &case.config) {
             Ok(output) => output,
             Err(error) => panic!(
                 "\n[step 7] running batch {batch_index} alone returned an error:\n  {error}\n{}",
@@ -810,6 +885,7 @@ fn describe_expected_shapes(case: &Case) -> String {
          \x20 value weight:  {:?}\n\
          \x20 output weight: {:?}  = [hidden_size, head_count * head_dimension]\n\
          \x20 query_norm/key_norm: [head_dimension] = [{head_dimension}]\n\
+         \x20 rope_cos/rope_sin: {:?}  = [sequence, rope_dimension / 2], positions {}..{}\n\
          Expected shapes:\n\
          \x20 1. query+gate  -> [{batch}, {sequence}, {}]   (per head: {head_dimension} query then {head_dimension} gate)\n\
          \x20 2. query        -> [{batch}, {}, {sequence}, {head_dimension}]\n\
@@ -823,6 +899,9 @@ fn describe_expected_shapes(case: &Case) -> String {
         case.weights.key.dims(),
         case.weights.value.dims(),
         case.weights.output.dims(),
+        case.rope_cos.dims(),
+        case.first_position,
+        case.first_position + sequence,
         2 * query_dimension,
         attention.head_count,
         attention.key_value_head_count,
@@ -876,8 +955,18 @@ fn create_case(
     rope_dimension: usize,
     seed: u64,
 ) -> Case {
+    let config = create_config(
+        head_count,
+        key_value_head_count,
+        head_dimension,
+        rope_dimension,
+    );
+    let (rope_cos, rope_sin) = create_rope_tables(0, sequence, &config);
     Case {
         hidden: create_tensor(&[batch, sequence, hidden_size], seed),
+        first_position: 0,
+        rope_cos,
+        rope_sin,
         weights: create_weights(
             hidden_size,
             head_count,
@@ -885,13 +974,51 @@ fn create_case(
             head_dimension,
             seed + 1,
         ),
-        config: create_config(
-            head_count,
-            key_value_head_count,
-            head_dimension,
-            rope_dimension,
-        ),
+        config,
     }
+}
+
+/// Builds the `[sequence, rope_dimension / 2]` cos and sin tables for
+/// positions `first_position..first_position + sequence`.
+fn create_rope_tables(
+    first_position: usize,
+    sequence: usize,
+    config: &AttentionConfig,
+) -> (Tensor, Tensor) {
+    let half = config.rope_dimension / 2;
+    let angles: Vec<f32> = (0..sequence)
+        .flat_map(|row| {
+            (0..half).map(move |index| {
+                compute_rope_angle(
+                    first_position + row,
+                    index,
+                    config.rope_dimension,
+                    config.rope_frequency_base,
+                )
+            })
+        })
+        .collect();
+    let cos = angles.iter().map(|angle| angle.cos()).collect();
+    let sin = angles.iter().map(|angle| angle.sin()).collect();
+    (
+        Tensor::from_vec(cos, (sequence, half), &Device::Cpu).unwrap(),
+        Tensor::from_vec(sin, (sequence, half), &Device::Cpu).unwrap(),
+    )
+}
+
+/// `position / base^(2 * index / rotated_dimension)`.
+fn compute_rope_angle(position: usize, index: usize, rotated_dimension: usize, base: f32) -> f32 {
+    let frequency = 1.0 / base.powf(2.0 * index as f32 / rotated_dimension as f32);
+    position as f32 * frequency
+}
+
+/// Moves the case's sequence to start at `first_position` and rebuilds its tables.
+fn set_first_position(case: &mut Case, first_position: usize) {
+    let (_, sequence, _) = case.hidden.dims3().unwrap();
+    let (rope_cos, rope_sin) = create_rope_tables(first_position, sequence, &case.config);
+    case.first_position = first_position;
+    case.rope_cos = rope_cos;
+    case.rope_sin = rope_sin;
 }
 
 fn create_config(
