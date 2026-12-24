@@ -100,10 +100,20 @@ pub fn compute_full_attention(
     // by rotating the first half of the input tokens differently.
     //
     // Shape for xs: [batch, sequence, heads, dim]
-    let roped_query =
-        compute_partial_rope(&normalized_query, rope_cos, rope_sin, config.rope_dimension)?;
-    let roped_key =
-        compute_partial_rope(&normalized_key, rope_cos, rope_sin, config.rope_dimension)?;
+    let roped_query = compute_partial_rope(
+        &normalized_query,
+        rope_cos,
+        rope_sin,
+        sequence,
+        config.rope_dimension,
+    )?;
+    let roped_key = compute_partial_rope(
+        &normalized_key,
+        rope_cos,
+        rope_sin,
+        sequence,
+        config.rope_dimension,
+    )?;
 
     // Groupped Query Attention
     let g = config.head_count / config.key_value_head_count;
@@ -128,5 +138,20 @@ pub fn compute_full_attention(
         Some(&causal_mask),
     )?;
 
-    Ok(attention.broadcast_mul(&sigmoid(&gate.transpose(1, 2)?.contiguous()?)?)?)
+    let output = attention
+        .broadcast_mul(&sigmoid(&gate.transpose(1, 2)?.contiguous()?)?)?
+        // [batch, heads, sequence, head dims] -> [batch, sequence, heads, head dims]
+        .transpose(1, 2)?;
+
+    let merged = output
+        // merge b and s, heads and head dims
+        .reshape((
+            output.dims()[0] * output.dims()[1],
+            output.dims()[2] * output.dims()[3],
+        ))?
+        // project out
+        .matmul(&weights.output.t()?)?;
+
+    // Reshape to match the hidden_states at start
+    Ok(merged.reshape((batch, sequence, hidden_dimension))?)
 }

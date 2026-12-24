@@ -3,6 +3,8 @@ use candle_core::Tensor;
 use candle_nn::ops::softmax;
 
 /// If a mask is supplied, then it will apply it against the qk.
+/// expected input and output tensors:
+/// [batch, sequence, heads, head dims] -> [batch, heads, sequence, head dims]
 pub fn compute_attention(
     query: &Tensor,
     key: &Tensor,

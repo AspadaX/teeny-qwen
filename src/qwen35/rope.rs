@@ -1,6 +1,6 @@
 //! RoPE cos/sin tables for Qwen3.5 partial rotary embeddings.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use candle_core::{D, Device, Tensor};
 use candle_nn::rotary_emb::rope_thd;
 
@@ -59,8 +59,18 @@ pub fn compute_partial_rope(
     xs: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
+    sequence: usize,
     rope_dimension: usize,
 ) -> Result<Tensor> {
+    let expected_table_shape = [sequence, rope_dimension / 2];
+
+    if cos.dims() != expected_table_shape || sin.dims() != expected_table_shape {
+        return Err(anyhow!(
+            "Wrong cos and sin talbe shape, expected: {:?}",
+            expected_table_shape
+        ));
+    }
+
     let left_not_to_rope_length = xs.dim(D::Minus1)? - rope_dimension;
 
     let to_rope = xs.narrow(D::Minus1, 0, rope_dimension)?.contiguous()?;

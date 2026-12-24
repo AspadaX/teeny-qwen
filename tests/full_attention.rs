@@ -168,7 +168,8 @@ fn step_3_gate_is_per_head_and_sigmoid() {
     }
     let value = Tensor::from_vec(value_values, (head_dimension, hidden_size), &device).unwrap();
 
-    let config = create_config(head_count, 1, head_dimension, 0);
+    // Queries and keys are zero here, so RoPE has nothing to rotate.
+    let config = create_config(head_count, 1, head_dimension, 4);
     let (rope_cos, rope_sin) = create_rope_tables(0, sequence, &config);
     let case = Case {
         hidden,
@@ -225,18 +226,28 @@ fn step_3_gate_is_per_head_and_sigmoid() {
 // Step 4: per-head RMSNorm on query and key.
 // ---------------------------------------------------------------------------
 
-/// `rope_dimension = 0` turns RoPE off, so this step only tests normalization.
+/// Identity RoPE tables (`cos = 1`, `sin = 0`) rotate by angle 0, so this step
+/// only tests normalization.
 #[test]
 fn step_4_query_key_rms_norm() {
-    let mut case = create_case(1, 3, 16, 2, 1, 8, 0, 401);
+    let mut case = create_case(1, 3, 16, 2, 1, 8, 4, 401);
     zero_gate(&mut case.weights, 2, 8);
 
+    let (sequence, half) = (3, case.config.rope_dimension / 2);
+    case.rope_cos = Tensor::ones((sequence, half), DType::F32, &Device::Cpu).unwrap();
+    case.rope_sin = Tensor::zeros((sequence, half), DType::F32, &Device::Cpu).unwrap();
+
+    // The reference without RoPE is the expected result for identity tables.
+    let expected = compute_reference(&case, Mistake::NoRope);
+
     let output = run("step 4", &case);
-    assert_close(
+    assert_values_close(
         "step 4",
         &case,
         &output,
-        "  rope_dimension is 0 here, so only the per-head RMSNorm is under test.\n\
+        &expected,
+        TOLERANCE,
+        "  The RoPE tables are the identity here, so only the per-head RMSNorm is under test.\n\
          \x20 Normalize each query/key head over its own head_dimension, in float32:\n\
          \x20   y = x * weight / sqrt(mean(x²) + epsilon), with epsilon = 1e-5.\n\
          \x20 Do not normalize across heads, and do not normalize the gate.",
