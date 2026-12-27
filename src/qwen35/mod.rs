@@ -9,5 +9,6 @@ pub mod mask;
 pub mod rope;
 pub mod tensor_names;
 mod validate;
+pub mod weight;
 
 pub use config::{AttentionConfig, DeltaNetConfig, DeltaNetTensorLayout, LayerKind, Qwen35Config};
