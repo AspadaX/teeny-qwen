@@ -43,19 +43,60 @@ pub fn compute_gated_delta_net(
     let (batch, sequence, hidden_dimension) = hidden_states.dims3()?;
     let hidden_states = hidden_states.reshape((batch * sequence, hidden_dimension))?;
 
-    let beta = weights.beta_alpha.i(0)?;
-    let alpha = weights.beta_alpha.i(1)?;
+    let normalized_hidden_states = rms_norm(&hidden_states, &weights.norm, rms_norm_epsilon)?;
 
-    // TODO: this needs double check
-    let normalized_hidden_states = rms_norm(&hidden_states, &alpha, rms_norm_epsilon)?;
-
-    // TODO: i dont think they are in the same shape to matmul each other.
-    let a = normalized_hidden_states.matmul(&alpha)?;
-    let b = normalized_hidden_states.matmul(&beta)?;
-
+    let ba = normalized_hidden_states.matmul(&weights.beta_alpha.t()?)?;
     let uz = normalized_hidden_states
         // [bs, h] * [in, out]
         .matmul(&weights.attention_query_key_value_gate.t()?)?;
+
+    let b = ba.narrow(1, 0, config.value_heads)?;
+    let a = ba.narrow(1, config.value_heads, config.value_heads)?;
+
+    // in len, we use query and key's total head dims to plus value's, because they
+    // are fused together to form an u
+    let u = uz.narrow(
+        1,
+        0,
+        (config.key_heads * 2 * config.key_head_dimension)
+            + (config.value_heads * config.value_head_dimension),
+    )?; // [b * s, d]
+    let z = uz.narrow(1, 0, config.value_heads * config.value_head_dimension)?;
+
+    let (channels, kernel_size) = weights.conv1d.dims2()?;
+
+    let u_reshaped = u
+        .reshape((batch, sequence, *u.dims().last().unwrap()))?
+        .t()?
+        .pad_with_zeros(2, kernel_size - 1, 0)?;
+    let convoluted_u = u_reshaped
+        .conv1d(&weights.conv1d.unsqueeze(1)?, 0, 1, 1, channels)?
+        .silu()?
+        .t()?; // [b, s, d]
+
+    // Split query, key and value back after conv1d
+    let query = convoluted_u
+        .narrow(2, 0, config.key_heads * config.key_head_dimension)?
+        .reshape((batch, sequence, config.key_heads, config.key_head_dimension))?;
+    let key = convoluted_u
+        .narrow(
+            2,
+            config.key_heads * config.key_head_dimension,
+            config.key_heads * config.key_head_dimension,
+        )?
+        .reshape((batch, sequence, config.key_heads, config.key_head_dimension))?;
+    let value = convoluted_u
+        .narrow(
+            2,
+            (config.key_heads * config.key_head_dimension) * 2,
+            config.value_heads * config.value_head_dimension,
+        )?
+        .reshape((
+            batch,
+            sequence,
+            config.value_heads,
+            config.value_head_dimension,
+        ))?;
 
     Ok(())
 }
