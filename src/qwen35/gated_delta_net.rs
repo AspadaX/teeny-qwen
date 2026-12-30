@@ -1,8 +1,8 @@
 use anyhow::Result;
 use candle_core::{IndexOp, Tensor};
-use candle_nn::ops::{rms_norm, softmax};
+use candle_nn::ops::{rms_norm, sigmoid, softmax};
 
-use crate::qwen35::DeltaNetConfig;
+use crate::{operators::softplus::softplus, qwen35::DeltaNetConfig};
 
 /// |    2 | blk.0.ssm_a                      | Block 0 State Space Model State Compression     | (  16)      16 |   16 x    1 x 1 x 1 | F32  | 32.0000 |
 /// |    3 | blk.0.ssm_conv1d.weight          | Block 0 State Space Model Rolling/Shift (W)     | (~25K)   24576 |    4 x 6144 x 1 x 1 | F32  | 32.0000 |
@@ -53,6 +53,8 @@ pub fn compute_gated_delta_net(
     let b = ba.narrow(1, 0, config.value_heads)?;
     let a = ba.narrow(1, config.value_heads, config.value_heads)?;
 
+    let (channels, kernel_size) = weights.conv1d.dims2()?;
+
     // in len, we use query and key's total head dims to plus value's, because they
     // are fused together to form an u
     let u = uz.narrow(
@@ -61,9 +63,11 @@ pub fn compute_gated_delta_net(
         (config.key_heads * 2 * config.key_head_dimension)
             + (config.value_heads * config.value_head_dimension),
     )?; // [b * s, d]
-    let z = uz.narrow(1, 0, config.value_heads * config.value_head_dimension)?;
-
-    let (channels, kernel_size) = weights.conv1d.dims2()?;
+    let z = uz.narrow(
+        1,
+        channels,
+        config.value_heads * config.value_head_dimension,
+    )?;
 
     let u_reshaped = u
         .reshape((batch, sequence, *u.dims().last().unwrap()))?
@@ -97,6 +101,14 @@ pub fn compute_gated_delta_net(
             config.value_heads,
             config.value_head_dimension,
         ))?;
+
+    let g = weights
+        .a
+        .broadcast_mul(&softplus(&a.broadcast_add(&weights.dt)?)?)?;
+
+    // Shaped to [b, s, h]
+    let alpha_t = g.exp()?.reshape((batch, sequence, config.value_heads))?;
+    let beta_t = sigmoid(&b)?.reshape((batch, sequence, config.value_heads))?;
 
     Ok(())
 }
